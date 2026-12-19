@@ -5,21 +5,36 @@ on:
   push:
     branches: ["main"]
   workflow_dispatch:
+  # The fallback (fleet-images-fallback.yml) calls this when GitHub would not start the build (its minutes are used up):
+  # the same steps, on the project's own builder server, for the commit that run was for.
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: ""
+      sha:
+        type: string
+        default: ""
 permissions:
   contents: read
+env:
+  FLEET_SHA: ${{ inputs.sha || github.sha }}
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runner || '"ubuntu-latest"') }}
     outputs:
       services: ${{ steps.list.outputs.services }}
       repo: ${{ steps.list.outputs.repo }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.FLEET_SHA }}
           persist-credentials: false
       - id: list
         env:
           COMPOSE_FILE: ""
+          # This branch's build values (service: its resolved args), written by fleet deploy. Nothing is read from .env.
+          BUILD_VALUES: ${{ vars.FLEET_BUILD_MAIN }}
         run: |
           # The same file the server picks, from the repo's root: never compose's own lookup (it adds override files).
           cf="$COMPOSE_FILE"
@@ -28,10 +43,27 @@ jobs:
           fi
           config=$(docker compose --project-directory . -f "$cf" config --format json --no-interpolate --no-env-resolution)
           bad=$(jq -r '[.services | to_entries[] | select(.value.build) | .key as $k | .value.build
-            | (select((.args // {}) | to_entries | map(.value // "" | tostring) | any(contains("$"))) | "\($k): a build arg takes a value from .env"),
-              (select(.secrets or .ssh or .additional_contexts or .dockerfile_inline or ((.context // "") | test("^(https?|git)(://|@)"))) | "\($k): build secrets, ssh, extra contexts, an inline or a remote build")] | join("; ")' <<<"$config")
+            | (select(.secrets or .ssh or .additional_contexts or .dockerfile_inline or ((.context // "") | test("^(https?|git)(://|@)"))) | "\($k): build secrets, ssh, extra contexts, an inline or a remote build"),
+              (select([.context, .dockerfile, .target] | map(. // "" | tostring) | any(contains("$"))) | "\($k): its context, dockerfile or target takes a value from .env")] | join("; ")' <<<"$config")
           [ -z "$bad" ] || { echo "::error::unsupported so far: $bad"; exit 1; }
-          services=$(jq -c '[.services | to_entries[] | select(.value.build) | {name: (.key | ascii_downcase), context: .value.build.context, dockerfile: (.value.build.dockerfile // "Dockerfile"), target: (.value.build.target // ""), args: ((.value.build.args // {}) | to_entries | map("\(.key)=\(.value // "")") | join("\n"))}]' <<<"$config")
+          # A service whose build args take values is built with the values fleet sent, and tagged with their hash (the
+          # server computes the same). Compose writes a literal $ as $$: hashed as it is, unescaped for the build.
+          norm='def args: (.value.build.args // {}) | if type == "array" then map(split("=") | {key: .[0], value: (if length > 1 then .[1:] | join("=") else null end)}) | from_entries else . end;'
+          services='[]'
+          for n in $(jq -r '.services | to_entries[] | select(.value.build) | .key' <<<"$config"); do
+            svc=$(jq -c --arg n "$n" '{key: $n, value: .services[$n]}' <<<"$config")
+            valued=$(jq -r "$norm"' args | to_entries | any(.value == null or (.value | tostring | contains("$")))' <<<"$svc")
+            if [ "$valued" = true ]; then
+              a=$(jq -c --arg n "$n" '.[$n] // empty' <<<"${BUILD_VALUES:-"{}"}")
+              if [ -z "$a" ]; then echo "::warning::$n takes build values and fleet hasn't sent them yet: run fleet deploy"; continue; fi
+              tag="$FLEET_SHA-$(jq -j 'to_entries | sort_by(.key) | map("\(.key)=\(.value)\n") | join("")' <<<"$a" | sha256sum | cut -c1-8)"
+              a=$(jq -c 'map_values(gsub("\\$\\$"; "$"))' <<<"$a")
+            else
+              tag="$FLEET_SHA"
+              a=$(jq -c "$norm"' args' <<<"$svc")
+            fi
+            services=$(jq -c --argjson s "$services" --arg tag "$tag" --argjson a "$a" '$s + [{name: (.key | ascii_downcase), tag: $tag, context: .value.build.context, dockerfile: (.value.build.dockerfile // "Dockerfile"), target: (.value.build.target // ""), args: ($a | to_entries | map("\(.key)=\(.value // "")") | join("\n"))}]' <<<"$svc")
+          done
           echo "services=$services" >> "$GITHUB_OUTPUT"
           echo "repo=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
   build:
@@ -40,7 +72,7 @@ jobs:
       contents: read
       packages: write
     if: ${{ needs.plan.outputs.services != '[]' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ fromJSON(inputs.runner || '"ubuntu-24.04-arm"') }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.FLEET_SHA }}
           persist-credentials: false
       - uses: docker/setup-qemu-action@v3
         if: ${{ contains('linux/arm64', ',') }}
@@ -65,6 +98,6 @@ jobs:
           build-args: ${{ matrix.service.args }}
           platforms: linux/arm64
           push: true
-          tags: ghcr.io/${{ needs.plan.outputs.repo }}/${{ matrix.service.name }}:${{ github.sha }}
+          tags: ghcr.io/${{ needs.plan.outputs.repo }}/${{ matrix.service.name }}:${{ matrix.service.tag }}
           cache-from: type=gha,scope=${{ matrix.service.name }}
           cache-to: type=gha,scope=${{ matrix.service.name }},mode=max
